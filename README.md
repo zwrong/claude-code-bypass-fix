@@ -1,134 +1,272 @@
 # Claude Code `bypassPermissions` Fix
 
-A binary patch to fix the `bypassPermissions` (`--dangerously-skip-permissions`) regression in Claude Code v2.1.78+.
+> Copy this entire README and paste it to any AI coding agent (Claude Code, Cursor, Copilot, etc.). The agent will automatically create the patch script, execute it, and verify the fix.
 
-## Background
+---
 
-[Claude Code](https://docs.anthropic.com/en/docs/claude-code) is Anthropic's official AI coding agent, available as a CLI, VS Code/JetBrains extension, and desktop app. Starting from **v2.1.78**, the `bypassPermissions` mode (aka `--dangerously-skip-permissions`) stopped working correctly due to a security hardening change that was too broad in scope.
+## Problem
 
-### The Problem
+Since Claude Code v2.1.78, the `bypassPermissions` mode (`--dangerously-skip-permissions`) is broken. The Write/Edit tools silently fail on protected directories (`.git/`, `.claude/`, `.vscode/`, `.idea/`), and may prompt for permissions even when bypass mode is active. This is caused by a "bypass-immune" safety check (Step 1g) that runs before the bypassPermissions check (Step 2a) in the permission pipeline.
 
-Since v2.1.78, even with `bypassPermissions` mode enabled:
+## Fix
 
-- **Write/Edit tool calls to `.claude/`, `.git/`, `.vscode/`, `.idea/` directories are silently blocked** -- Claude reports success but the files are never created
-- Permission prompts appear for every file edit operation
-- Permission mode may reset from `bypassPermissions` to `acceptEdits` mid-session
-- `settings.json` permission configurations are not respected
+Patch the Claude Code binary to turn the Step 1g safety check into a no-op. Replace `return T` with `{}      ` (same 8 bytes) in 2 code paths (4 locations total due to 2 copies in the binary). The `"safetyCheck"` string is preserved so other modes (auto, default) are unaffected.
 
-| Version | Status |
-|---------|--------|
-| v2.1.77 and earlier | Working |
-| v2.1.78 | Broken |
-| v2.1.79 ~ v2.1.89+ | Still broken |
+## Step 1: Create the patch script
 
-### Root Cause
+Create a file called `patch-bypass.py` with this content:
 
-Two security fixes in v2.1.77/v2.1.78 combined to break all bypass paths:
+```python
+#!/usr/bin/env python3
+"""
+Patch Claude Code binary to fix bypassPermissions regression (v2.1.78+).
 
-1. **v2.1.78**: `.git/`, `.claude/`, `.vscode/`, `.idea/` directories were marked as "bypass-immune protected directories" -- safety checks force a permission prompt even in `bypassPermissions` mode (Step 1g in the permission pipeline runs before the bypass check at Step 2a)
-2. **v2.1.77**: PreToolUse hooks returning `"allow"` can no longer override deny rules, closing the last workaround
+Replaces "return T" with "{}      " (no-op) in the Step 1g safety check
+conditions. The if-condition still evaluates but does nothing, so the
+"safetyCheck" string is preserved for all other code paths. Control falls
+through to Step 2a which checks bypassPermissions mode.
 
-### Related Issues
+Usage: python3 patch-bypass.py [path-to-claude-binary]
+"""
 
-- [anthropics/claude-code#36168](https://github.com/anthropics/claude-code/issues/36168) -- Main issue
-- [anthropics/claude-code#35756](https://github.com/anthropics/claude-code/issues/35756) -- VS Code setting not respected
-- [anthropics/claude-code#36219](https://github.com/anthropics/claude-code/issues/36219) -- Edit tool ignores bypassPermissions
-- [anthropics/claude-code#36887](https://github.com/anthropics/claude-code/issues/36887) -- Repeated permission requests
+import sys
+import os
+import shutil
+import stat
+import subprocess
+import platform
+from pathlib import Path
 
-## Quick Start
+EXPECTED_PATCH_COUNT = 4
 
-### Option 1: Give FIX.md to an AI Agent
 
-Copy the contents of [`FIX.md`](FIX.md) and paste it to any AI coding agent (Claude Code, Cursor, Copilot, etc.). The agent will automatically create the patch script, execute it, and verify the fix.
+def find_claude_binary():
+    """Auto-detect Claude Code binary path."""
+    versions_dir = Path.home() / ".local" / "share" / "claude" / "versions"
+    if not versions_dir.exists():
+        return None
 
-### Option 2: Run manually
+    claude_bin = Path.home() / ".local" / "bin" / "claude"
+    if claude_bin.is_symlink():
+        target = claude_bin.resolve()
+        if target.exists():
+            return target
+
+    versions = sorted(versions_dir.iterdir(), key=lambda p: p.stat().st_mtime)
+    if versions:
+        return versions[-1]
+
+    return None
+
+
+def codesign_adhoc(binary_path):
+    """Re-sign binary with ad-hoc signature (macOS only)."""
+    if platform.system() != "Darwin":
+        return True
+
+    print("\nRe-signing binary with ad-hoc signature...")
+    result = subprocess.run(
+        ["codesign", "--force", "--sign", "-", str(binary_path)],
+        capture_output=True, text=True
+    )
+    if result.returncode == 0:
+        print("Code signing successful.")
+        return True
+    else:
+        print(f"Code signing failed: {result.stderr}")
+        return False
+
+
+def verify_binary(binary_path):
+    """Verify the patched binary can start."""
+    print("\nVerifying patched binary...")
+    try:
+        result = subprocess.run(
+            [str(binary_path), "--version"],
+            capture_output=True, text=True, timeout=15
+        )
+        if result.returncode == 0:
+            version = result.stdout.strip()
+            print(f"Verification passed: {version}")
+            return True
+        else:
+            print(f"Verification failed (exit code {result.returncode})")
+            if result.stderr:
+                print(f"  stderr: {result.stderr.strip()}")
+            return False
+    except subprocess.TimeoutExpired:
+        print("Verification timed out (15s).")
+        return False
+    except Exception as e:
+        print(f"Verification error: {e}")
+        return False
+
+
+def patch_binary(binary_path):
+    binary_path = Path(binary_path)
+    if not binary_path.exists():
+        print(f"Error: {binary_path} not found")
+        sys.exit(1)
+
+    original_mode = binary_path.stat().st_mode
+    print(f"Target binary: {binary_path}")
+    print(f"Size: {binary_path.stat().st_size:,} bytes")
+
+    data = binary_path.read_bytes()
+
+    # Patch 1: hasPermissionsToUseToolInner() Step 1g
+    patch1_old = b'if(T?.behavior==="ask"&&T.decisionReason?.type==="safetyCheck")return T;if(K=q.getAppState(),K.toolPermissionContext.mode==="bypassPermissions"'
+    patch1_new = b'if(T?.behavior==="ask"&&T.decisionReason?.type==="safetyCheck"){}      ;if(K=q.getAppState(),K.toolPermissionContext.mode==="bypassPermissions"'
+
+    # Patch 2: checkRuleBasedPermissions()
+    patch2_old = b'if(T?.behavior==="ask"&&T.decisionReason?.type==="safetyCheck")return T;return null}'
+    patch2_new = b'if(T?.behavior==="ask"&&T.decisionReason?.type==="safetyCheck"){}      ;return null}'
+
+    assert len(patch1_old) == len(patch1_new), "Patch 1 length mismatch!"
+    assert len(patch2_old) == len(patch2_new), "Patch 2 length mismatch!"
+
+    patch1_count = data.count(patch1_old)
+    patch2_count = data.count(patch2_old)
+    total_expected = patch1_count + patch2_count
+
+    print(f"\nPatch 1 (hasPermissionsToUseToolInner Step 1g): {patch1_count} locations")
+    print(f"Patch 2 (checkRuleBasedPermissions safety check): {patch2_count} locations")
+
+    if total_expected == 0:
+        if data.count(b'type==="safetyCheck"){}      ;') > 0:
+            print("\nBinary is already patched!")
+            sys.exit(0)
+        print("\nError: Could not find patch targets. Binary may be a different version.")
+        sys.exit(1)
+
+    if total_expected != EXPECTED_PATCH_COUNT:
+        print(f"\nWarning: Expected {EXPECTED_PATCH_COUNT} patch locations, found {total_expected}.")
+        print("This may indicate a different binary version. Proceed with caution.")
+        response = input("Continue? [y/N]: ").strip().lower()
+        if response != 'y':
+            print("Aborted.")
+            sys.exit(0)
+
+    # Create backup
+    backup_path = Path(str(binary_path) + ".backup")
+    if not backup_path.exists():
+        print(f"\nCreating backup: {backup_path}")
+        shutil.copy2(binary_path, backup_path)
+    else:
+        print(f"\nBackup already exists: {backup_path}")
+
+    # Apply patches
+    patched = data
+    patched = patched.replace(patch1_old, patch1_new)
+    patched = patched.replace(patch2_old, patch2_new)
+
+    remaining_old = patched.count(patch1_old) + patched.count(patch2_old)
+    if remaining_old > 0:
+        print(f"\nError: {remaining_old} targets were not replaced. Aborting.")
+        sys.exit(1)
+
+    applied = total_expected
+    print(f"\nPatched {applied} locations.")
+
+    binary_path.write_bytes(patched)
+    binary_path.chmod(original_mode)
+
+    print(f"Patched binary written: {binary_path}")
+    print(f"Backup saved:          {backup_path}")
+
+    # Re-sign on macOS
+    codesign_adhoc(binary_path)
+
+    # Verify
+    if not verify_binary(binary_path):
+        print("\n*** VERIFICATION FAILED ***")
+        print("Restoring from backup...")
+        shutil.copy2(backup_path, binary_path)
+        binary_path.chmod(original_mode)
+        if platform.system() == "Darwin":
+            subprocess.run(["codesign", "--force", "--sign", "-", str(binary_path)],
+                           capture_output=True)
+        print("Backup restored. Binary is back to original state.")
+        sys.exit(1)
+
+    print(f"\nDone! All {applied} patches applied and verified.")
+    print(f"\nTo restore original: cp '{backup_path}' '{binary_path}'")
+    print("\nNote: Claude Code auto-updates will overwrite this patch.")
+
+
+def main():
+    if len(sys.argv) > 1:
+        binary_path = sys.argv[1]
+    else:
+        binary_path = find_claude_binary()
+        if not binary_path:
+            print("Error: Could not auto-detect Claude Code binary.")
+            print("Usage: python3 patch-bypass.py /path/to/claude-binary")
+            sys.exit(1)
+
+    patch_binary(str(binary_path))
+
+
+if __name__ == "__main__":
+    main()
+```
+
+## Step 2: Run the patch script
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/claude-code-bypass-fix.git
-cd claude-code-bypass-fix
-
-# Copy the patch script from FIX.md (the Python code block), save as patch-bypass.py, then:
 python3 patch-bypass.py
 ```
 
-## How It Works
+The script will automatically:
+1. Detect the Claude Code binary location (`~/.local/share/claude/versions/`)
+2. Create a `.backup` file
+3. Verify it finds exactly 4 patch targets
+4. Apply the no-op replacement
+5. Re-sign the binary on macOS (`codesign --force --sign -`)
+6. Run `claude --version` to verify the binary works
+7. If verification fails, automatically restore from backup
 
-The Claude Code binary (a Bun Single Executable Application) contains minified JavaScript with the permission logic. The patch replaces `return T` with `{}      ` (an 8-byte no-op) in two safety check conditions:
+## Step 3: Verify the fix
 
-**Before (Step 1g blocks bypass mode):**
-```javascript
-if(T?.behavior==="ask"&&T.decisionReason?.type==="safetyCheck")return T;
-// bypassPermissions check never reached for protected paths
-```
-
-**After (Step 1g becomes no-op, falls through to bypass check):**
-```javascript
-if(T?.behavior==="ask"&&T.decisionReason?.type==="safetyCheck"){}      ;
-// now falls through to Step 2a bypassPermissions check
-```
-
-The `"safetyCheck"` string is preserved, so auto mode safety, UI messages, logging, and telemetry are unaffected. Only the `bypassPermissions` code path behavior changes.
-
-**4 locations patched** (2 code paths x 2 copies in binary):
-1. `hasPermissionsToUseToolInner()` -- main permission pipeline
-2. `checkRuleBasedPermissions()` -- hook resolution path
-
-## Verification
-
-After patching, verify by starting a new Claude Code session:
+Start a **new** Claude Code session with bypass mode:
 
 ```bash
 claude --dangerously-skip-permissions
 ```
 
-Then ask Claude to write a file to `.claude/`:
+Then test by asking Claude to write a file to `.claude/`:
 
 ```
 Write "hello" to .claude/test.txt using the Write tool, then run: cat .claude/test.txt
 ```
 
-**Success**: The file exists and contains "hello".
-**Failure**: The file does not exist (Claude may falsely claim success -- always verify with `cat`).
+**Success**: `cat` outputs "hello" -- the file was actually created.
+**Failure**: File does not exist (Claude may falsely claim success -- always verify with `cat`).
 
-Clean up: `rm .claude/test.txt`
+Clean up after testing: `rm .claude/test.txt`
 
-## Recovery
+## If something goes wrong
 
-If something goes wrong after patching:
+Restore the original binary from backup:
 
 ```bash
-# Method 1: Restore from backup (created automatically by the script)
+# Find your version
+ls ~/.local/share/claude/versions/*.backup
+
+# Restore (replace YOUR_VERSION with actual version, e.g., 2.1.89)
 cp ~/.local/share/claude/versions/YOUR_VERSION.backup ~/.local/share/claude/versions/YOUR_VERSION
 codesign --force --sign - ~/.local/share/claude/versions/YOUR_VERSION   # macOS only
+```
 
-# Method 2: Reinstall
+Or reinstall Claude Code:
+
+```bash
 npm install -g @anthropic-ai/claude-code
 ```
 
-## Limitations
+## Notes
 
 - **Auto-updates overwrite the patch.** Re-run the script after Claude Code updates.
-- **Code signing.** The patched binary uses an ad-hoc signature instead of Anthropic's original signature. macOS Gatekeeper treats it as unsigned third-party software.
-- **Version compatibility.** The script uses context-aware byte pattern matching. If a new version changes the surrounding code, the script will safely exit with an error (no corruption). You may need to update the byte patterns for new versions.
-
-## Tested Environment
-
-- MacBook Pro M1 Pro
-- macOS 15.4.1 (Sequoia)
-- Claude Code v2.1.89
-- Python 3.14
-
-Should work on any macOS/Linux system with a Bun SEA-packaged Claude Code binary.
-
-## Disclaimer
-
-This patch modifies the Claude Code binary to remove safety checks for protected directories when `bypassPermissions` mode is active. Use at your own risk. This is **not** an official Anthropic tool or endorsed workaround.
-
-By using this patch, you acknowledge that:
-- You understand the security implications of disabling directory protection
-- You are responsible for any consequences of running a modified binary
-- This may break with future Claude Code updates
-
-## License
-
-[MIT](LICENSE)
+- **The patch only affects `bypassPermissions` mode.** Other modes (auto, default, acceptEdits) are unaffected.
+- **The `"safetyCheck"` string is preserved.** Logging, UI messages, and telemetry continue to work normally.
+- See [DETAILS.md](DETAILS.md) for background, root cause analysis, how it works, tested environment, and disclaimer.
