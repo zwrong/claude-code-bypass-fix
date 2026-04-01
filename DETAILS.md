@@ -116,12 +116,14 @@ Should work on any macOS/Linux system with a Bun SEA-packaged Claude Code binary
 
 ## Disclaimer
 
-This patch modifies the Claude Code binary to remove safety checks for protected directories when `bypassPermissions` mode is active. Use at your own risk. This is **not** an official Anthropic tool or endorsed workaround.
+This project is created **solely for educational and research purposes** -- to study and understand how Claude Code's permission system works internally. It is **not intended for commercial use**, redistribution of proprietary code, or any activity that may infringe on Anthropic's intellectual property rights.
 
-By using this patch, you acknowledge that:
-- You understand the security implications of disabling directory protection
-- You are responsible for any consequences of running a modified binary
-- This may break with future Claude Code updates
+- This project does **not** contain any Anthropic source code or proprietary assets
+- The patch script operates on a locally installed binary that the user has already licensed from Anthropic
+- If Anthropic or any rights holder believes this project infringes on their rights, please open an issue and it will be taken down immediately
+- **Use at your own risk.** The author assumes no liability for any consequences of using this patch
+
+By using this project, you agree that you are solely responsible for ensuring your use complies with Anthropic's [Terms of Service](https://www.anthropic.com/terms) and all applicable laws.
 
 ## License
 
